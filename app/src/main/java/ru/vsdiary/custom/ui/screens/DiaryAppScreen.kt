@@ -7,6 +7,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,12 +25,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
@@ -62,6 +66,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
@@ -72,6 +77,9 @@ import ru.vsdiary.custom.data.DiaryRepository
 import ru.vsdiary.custom.data.DiaryState
 import ru.vsdiary.custom.data.HomeworkItem
 import ru.vsdiary.custom.data.ScheduleClock
+import ru.vsdiary.custom.data.SubjectMarks
+import ru.vsdiary.custom.sync.DirectApiSync
+import ru.vsdiary.custom.sync.SyncResult
 import ru.vsdiary.custom.ui.components.DotMatrixClock
 import ru.vsdiary.custom.ui.components.HomeworkBubbleCluster
 import ru.vsdiary.custom.ui.components.WidgetPreviewCard
@@ -104,15 +112,34 @@ fun DiaryAppScreen(
     repo: DiaryRepository
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var activeTab by remember { mutableStateOf(MainTab.WALL) }
     var showSyncWeb by remember { mutableStateOf(false) }
     var showCustomize by remember { mutableStateOf(false) }
     var showAddDialog by remember { mutableStateOf(false) }
     var selectedHw by remember { mutableStateOf<HomeworkItem?>(null) }
+    var selectedSubjectMarks by remember { mutableStateOf<SubjectMarks?>(null) }
+    var quickSyncBusy by remember { mutableStateOf(false) }
 
     val status = remember(state.lessons) { ScheduleClock.evaluate(state.lessons) }
     val accent = Color(state.theme.accentHex)
     val isNothing = state.theme.style == AppStyle.NOTHING_DOT
+
+    fun triggerFastPoll() {
+        if (quickSyncBusy) return
+        if (!state.isAuthenticated || state.endpoints.isEmpty()) {
+            showSyncWeb = true
+            return
+        }
+        scope.launch {
+            quickSyncBusy = true
+            val res = DirectApiSync.pollNow(context, repo, fullYear = false, notifyDiffs = true)
+            quickSyncBusy = false
+            if (res == SyncResult.NEEDS_LOGIN) {
+                showSyncWeb = true
+            }
+        }
+    }
 
     if (showSyncWeb) {
         SyncWebViewScreen(
@@ -132,7 +159,7 @@ fun DiaryAppScreen(
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             TopStatusHeader(
-                statusText = status.statusText,
+                statusText = if (quickSyncBusy) "Обновляю данные..." else status.statusText,
                 accent = accent,
                 isAuthenticated = state.isAuthenticated,
                 onSyncClick = { showSyncWeb = true },
@@ -146,7 +173,9 @@ fun DiaryAppScreen(
                         status = status,
                         accent = accent,
                         isNothing = isNothing,
+                        quickSyncBusy = quickSyncBusy,
                         onOpenSync = { showSyncWeb = true },
+                        onFastPoll = { triggerFastPoll() },
                         onSelectHw = { selectedHw = it }
                     )
                     MainTab.HW -> HomeworkTabContent(
@@ -162,7 +191,10 @@ fun DiaryAppScreen(
                     MainTab.MARKS -> MarksTabContent(
                         state = state,
                         accent = accent,
-                        onOpenSync = { showSyncWeb = true }
+                        quickSyncBusy = quickSyncBusy,
+                        onOpenSync = { showSyncWeb = true },
+                        onFastPoll = { triggerFastPoll() },
+                        onSelectSubject = { selectedSubjectMarks = it }
                     )
                 }
             }
@@ -210,6 +242,83 @@ fun DiaryAppScreen(
         )
     }
 
+    selectedSubjectMarks?.let { sm ->
+        val avg = String.format(Locale.US, "%.2f", sm.average)
+        AlertDialog(
+            onDismissRequest = { selectedSubjectMarks = null },
+            containerColor = MaterialTheme.colorScheme.surface,
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(sm.subject, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    Text(avg, color = accent, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Всего оценок: ${sm.marks.size}",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                    if (sm.records.isNotEmpty()) {
+                        sm.records.reversed().forEach { rec ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    val meta = listOf(rec.date, rec.period).filter { it.isNotBlank() }.joinToString(" · ")
+                                    Text(
+                                        text = meta.ifBlank { "Без даты" },
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    if (rec.reason.isNotBlank()) {
+                                        Text(
+                                            text = rec.reason,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            fontSize = 11.sp
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = rec.value.toString(),
+                                    color = markColor(rec.value),
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = sm.marks.joinToString(", "),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontSize = 15.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { selectedSubjectMarks = null }) { Text("Закрыть") }
+            }
+        )
+    }
+
     if (showAddDialog) {
         QuickAddDialog(
             isLessonMode = activeTab == MainTab.LESSONS,
@@ -238,6 +347,13 @@ fun DiaryAppScreen(
             )
         }
     }
+}
+
+private fun markColor(m: Int): Color = when (m) {
+    5 -> Color(0xFF00E676)
+    4 -> Color(0xFF40C4FF)
+    3 -> Color(0xFFFFAB40)
+    else -> Color(0xFFFF5252)
 }
 
 @Composable
@@ -296,7 +412,9 @@ private fun WallTabContent(
     status: ru.vsdiary.custom.data.ActiveLessonStatus,
     accent: Color,
     isNothing: Boolean,
+    quickSyncBusy: Boolean,
     onOpenSync: () -> Unit,
+    onFastPoll: () -> Unit,
     onSelectHw: (HomeworkItem) -> Unit
 ) {
     val today = LocalDate.now()
@@ -306,6 +424,8 @@ private fun WallTabContent(
     val weekNum = today.get(WeekFields.ISO.weekOfWeekBasedYear())
     val parity = if (weekNum % 2 == 0) "ЧЁТ" else "НЕЧЁТ"
     val pendingHw = state.homework.count { !it.completed }
+    val totalMarks = state.marks.sumOf { it.marks.size }
+    val syncedDays = state.lessons.map { it.date }.filter { it.isNotEmpty() }.distinct().size
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -357,7 +477,7 @@ private fun WallTabContent(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (state.isAuthenticated) "Виртуальная школа подключена" else "Войти в Виртуальную школу",
                             color = MaterialTheme.colorScheme.onSurface,
@@ -365,18 +485,44 @@ private fun WallTabContent(
                             fontSize = 14.sp
                         )
                         Text(
-                            text = "Синхронизация: ${state.lastSyncTime}",
+                            text = "Синхр: ${state.lastSyncTime} · $syncedDays дн. · $totalMarks оц.",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontSize = 12.sp
                         )
+                        if (state.isAuthenticated && state.theme.liveSyncEnabled) {
+                            Text(
+                                text = "Живой мониторинг: каждые ${state.theme.liveSyncIntervalSec}с",
+                                color = Color(0xFF00E676),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
                     }
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(accent)
-                            .padding(horizontal = 12.dp, vertical = 6.dp)
-                    ) {
-                        Text("ВШ", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        if (state.isAuthenticated && state.endpoints.isNotEmpty()) {
+                            Surface(
+                                onClick = onFastPoll,
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Box(modifier = Modifier.padding(8.dp), contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Rounded.Bolt,
+                                        contentDescription = "Instant Sync",
+                                        tint = if (quickSyncBusy) Color(0xFFFFD600) else Color(0xFF00E676),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(accent)
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text("ВШ", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
                     }
                 }
             }
@@ -719,12 +865,19 @@ private fun LessonsTabContent(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun MarksTabContent(
     state: DiaryState,
     accent: Color,
-    onOpenSync: () -> Unit
+    quickSyncBusy: Boolean,
+    onOpenSync: () -> Unit,
+    onFastPoll: () -> Unit,
+    onSelectSubject: (SubjectMarks) -> Unit
 ) {
+    val allNums = state.marks.flatMap { it.marks }
+    val globalAvg = if (allNums.isNotEmpty()) String.format(Locale.US, "%.2f", allNums.average()) else "—"
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 96.dp),
@@ -736,24 +889,49 @@ private fun MarksTabContent(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Оценки",
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Surface(
-                    onClick = onOpenSync,
-                    shape = CircleShape,
-                    color = accent
-                ) {
+                Column {
                     Text(
-                        text = "Синхр. ВШ",
-                        color = Color.Black,
+                        text = "Оценки",
+                        fontSize = 26.sp,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                        color = MaterialTheme.colorScheme.onBackground
                     )
+                    Text(
+                        text = "Всего ${allNums.size} оц. · ср. балл $globalAvg",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 12.sp
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (state.isAuthenticated && state.endpoints.isNotEmpty()) {
+                        Surface(
+                            onClick = onFastPoll,
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface,
+                            modifier = Modifier.border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                        ) {
+                            Text(
+                                text = if (quickSyncBusy) "..." else "Обновить",
+                                color = Color(0xFF00E676),
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                    Surface(
+                        onClick = onOpenSync,
+                        shape = CircleShape,
+                        color = accent
+                    ) {
+                        Text(
+                            text = "Весь год",
+                            color = Color.Black,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                        )
+                    }
                 }
             }
         }
@@ -766,6 +944,7 @@ private fun MarksTabContent(
                 else -> Color(0xFFFF5252)
             }
             Surface(
+                onClick = { onSelectSubject(item) },
                 color = MaterialTheme.colorScheme.surface,
                 shape = RoundedCornerShape(18.dp),
                 modifier = Modifier
@@ -774,18 +953,21 @@ private fun MarksTabContent(
             ) {
                 Row(
                     modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalAlignment = Alignment.Top,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
                         Text(
-                            text = item.subject,
+                            text = "${item.subject} (${item.marks.size})",
                             color = MaterialTheme.colorScheme.onSurface,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
                         )
-                        Spacer(Modifier.height(6.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Spacer(Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             item.marks.forEach { m ->
                                 Box(
                                     modifier = Modifier
@@ -796,12 +978,7 @@ private fun MarksTabContent(
                                 ) {
                                     Text(
                                         text = m.toString(),
-                                        color = when (m) {
-                                            5 -> Color(0xFF00E676)
-                                            4 -> Color(0xFF40C4FF)
-                                            3 -> Color(0xFFFFAB40)
-                                            else -> Color(0xFFFF5252)
-                                        },
+                                        color = markColor(m),
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 13.sp
                                     )
@@ -895,13 +1072,75 @@ private fun CustomizationSheet(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 18.dp, vertical = 8.dp)
             .navigationBarsPadding(),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Text("Кастомизация и виджет", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Text("Кастомизация и мониторинг", fontSize = 20.sp, fontWeight = FontWeight.Bold)
 
         WidgetPreviewCard(status = status, theme = theme)
+
+        Text("Мгновенные обновления и пуши", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Живой мониторинг оценок и ДЗ", fontWeight = FontWeight.SemiBold)
+                Text("Прямой опрос API в фоне без задержки 15 мин", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(
+                checked = theme.liveSyncEnabled,
+                onCheckedChange = { v -> onUpdate { it.copy(liveSyncEnabled = v) } }
+            )
+        }
+
+        if (theme.liveSyncEnabled) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(60 to "60 сек", 180 to "3 мин", 300 to "5 мин").forEach { (sec, label) ->
+                    val active = theme.liveSyncIntervalSec == sec
+                    Surface(
+                        onClick = { onUpdate { it.copy(liveSyncIntervalSec = sec) } },
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (active) Color(theme.accentHex) else MaterialTheme.colorScheme.surfaceVariant
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (active) Color.Black else MaterialTheme.colorScheme.onSurface,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Уведомления о новых оценках")
+            Switch(
+                checked = theme.notifyOnNewMarks,
+                onCheckedChange = { v -> onUpdate { it.copy(notifyOnNewMarks = v) } }
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Уведомления о новом ДЗ")
+            Switch(
+                checked = theme.notifyOnNewHomework,
+                onCheckedChange = { v -> onUpdate { it.copy(notifyOnNewHomework = v) } }
+            )
+        }
 
         Text("Стиль интерфейса", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -989,7 +1228,7 @@ private fun CustomizationSheet(
             )
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(14.dp))
     }
 }
 
