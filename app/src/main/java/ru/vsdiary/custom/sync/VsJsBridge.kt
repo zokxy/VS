@@ -13,36 +13,66 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
+import ru.vsdiary.custom.data.CapturedEndpoint
 import ru.vsdiary.custom.data.DiaryRepository
 import ru.vsdiary.custom.data.HomeworkItem
 import ru.vsdiary.custom.data.LessonItem
+import ru.vsdiary.custom.data.MarkRecord
 import ru.vsdiary.custom.data.ScheduleClock
 import ru.vsdiary.custom.data.SubjectMarks
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.temporal.ChronoUnit
 
 class VsJsBridge(
     private val repo: DiaryRepository,
     private val scope: CoroutineScope,
-    private val onScheduleUrl: ((url: String, step: Int, from: Int, to: Int) -> Unit)? = null,
+    private val onScheduleRequest: ((url: String, method: String, body: String, step: Int, from: Int, to: Int) -> Unit)? = null,
+    private val notifyDiffs: Boolean = false,
     private val onStatus: (String) -> Unit
 ) {
     private val json = Json { ignoreUnknownKeys = true }
 
     @JavascriptInterface
-    fun onNetworkPayload(url: String, body: String) {
-        if (body.length < 4) return
+    fun onNetworkPayloadEx(method: String, url: String, reqBody: String, headersJson: String, respBody: String) {
+        if (respBody.length < 4) return
         scope.launch(Dispatchers.IO) {
-            runCatching { handle(url, body, fromDom = false) }
+            runCatching {
+                val hdrs = parseHeadersMap(headersJson)
+                handle(
+                    url = url,
+                    body = respBody,
+                    fromDom = false,
+                    method = method.ifBlank { "GET" },
+                    reqBody = reqBody,
+                    reqHeaders = hdrs,
+                    notifyDiffs = notifyDiffs
+                )
+            }
         }
+    }
+
+    @JavascriptInterface
+    fun onNetworkPayload(url: String, body: String) {
+        onNetworkPayloadEx("GET", url, "", "{}", body)
     }
 
     @JavascriptInterface
     fun onDomScraped(rawJson: String) {
         if (rawJson.length < 4) return
         scope.launch(Dispatchers.IO) {
-            runCatching { handle("dom://vs.belregion.ru", rawJson, fromDom = true) }
+            runCatching {
+                handle(
+                    url = "dom://vs.belregion.ru",
+                    body = rawJson,
+                    fromDom = true,
+                    method = "GET",
+                    reqBody = "",
+                    reqHeaders = emptyMap(),
+                    notifyDiffs = notifyDiffs
+                )
+            }
         }
     }
 
@@ -67,30 +97,98 @@ class VsJsBridge(
         }
     }
 
-    private suspend fun handle(url: String, body: String, fromDom: Boolean) {
-        repo.appendRaw(url, body)
+    suspend fun processExternalPayload(
+        url: String,
+        body: String,
+        notifyDiffs: Boolean
+    ): Boolean {
+        return runCatching {
+            handle(
+                url = url,
+                body = body,
+                fromDom = false,
+                method = "GET",
+                reqBody = "",
+                reqHeaders = emptyMap(),
+                notifyDiffs = notifyDiffs,
+                allowLearn = false
+            )
+        }.getOrDefault(false)
+    }
 
-        if (!fromDom && isIgnoredUrl(url)) return
+    private fun parseHeadersMap(raw: String): Map<String, String> {
+        if (raw.length < 2) return emptyMap()
+        return runCatching {
+            val obj = json.parseToJsonElement(raw) as? JsonObject ?: return emptyMap()
+            val out = LinkedHashMap<String, String>()
+            for ((k, v) in obj) {
+                val low = k.lowercase()
+                if (low == "cookie" || low == "host" || low == "content-length") continue
+                val str = (v as? JsonPrimitive)?.contentOrNull ?: continue
+                if (str.isNotBlank()) out[k] = str
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    private suspend fun handle(
+        url: String,
+        body: String,
+        fromDom: Boolean,
+        method: String,
+        reqBody: String,
+        reqHeaders: Map<String, String>,
+        notifyDiffs: Boolean,
+        allowLearn: Boolean = true
+    ): Boolean {
+        repo.appendRaw("$method $url" + if (reqBody.isNotBlank()) " [BODY: ${reqBody.take(180)}]" else "", body)
+
+        if (!fromDom && isIgnoredUrl(url)) return false
 
         val root = json.parseToJsonElement(body)
-        val urlDate = singleDateIn(url)
+        val urlDate = singleDateIn(url) ?: singleDateIn(reqBody)
 
         val lessons: List<LessonItem>
         val homework: List<HomeworkItem>
         val marks: List<SubjectMarks>
 
         if (fromDom && root is JsonObject && root["__domPayload"] != null) {
+            val periodTag = root.prim("period").orEmpty()
             lessons = parseDomLessons(root["lessons"] as? JsonArray)
             homework = parseDomHomework(root["homework"] as? JsonArray)
-            marks = parseDomMarks(root["marks"] as? JsonArray)
+            marks = parseDomMarks(root["marks"] as? JsonArray, periodTag)
         } else {
             lessons = extractLessons(root, urlDate)
             homework = extractHomework(root, urlDate)
-            marks = extractMarks(root, url)
+            marks = extractMarks(root, url, urlDate)
         }
 
         if (lessons.isEmpty() && homework.isEmpty() && marks.isEmpty()) {
-            return
+            return false
+        }
+
+        // Learn reusable API endpoints for fast DirectApiSync & full-year sweep!
+        if (!fromDom && allowLearn && url.startsWith("http")) {
+            val kind = when {
+                lessons.isNotEmpty() && marks.isNotEmpty() -> "MIXED"
+                lessons.isNotEmpty() -> "SCHEDULE"
+                marks.isNotEmpty() -> "MARKS"
+                else -> "HOMEWORK"
+            }
+            val hasDate = DATE_ANY_RE.containsMatchIn(url) || DATE_ANY_RE.containsMatchIn(reqBody)
+            val normId = (method + "_" + url.replace(DATE_ANY_RE, "D").replace(Regex("""\d+"""), "#") +
+                "_" + reqBody.replace(DATE_ANY_RE, "D").take(80)).hashCode().toString()
+            repo.rememberEndpoint(
+                CapturedEndpoint(
+                    id = normId,
+                    method = method.uppercase(),
+                    url = url,
+                    body = reqBody.take(2000),
+                    headers = reqHeaders,
+                    kind = kind,
+                    hasDate = hasDate
+                )
+            )
         }
 
         repo.applySyncedData(
@@ -98,18 +196,29 @@ class VsJsBridge(
             homework = homework.ifEmpty { null },
             marks = marks.ifEmpty { null },
             logUrl = url,
-            preview = body
+            preview = body,
+            notifyDiffs = notifyDiffs
         )
 
-        onStatus("Скопировано: ${lessons.size} ур., ${homework.size} ДЗ, ${marks.size} предм.")
+        val totalMarksCount = marks.sumOf { it.marks.size }
+        onStatus("Скопировано: ${lessons.size} ур., ${homework.size} ДЗ, $totalMarksCount оц.")
 
-        if (!fromDom && lessons.isNotEmpty()) {
-            val dates = lessons.map { it.date }.filter { it.isNotEmpty() }.distinct().size
-            when {
-                dates >= 2 -> onScheduleUrl?.invoke(url, 7, -3, 4)
-                dates == 1 -> onScheduleUrl?.invoke(url, 1, -7, 14)
+        // Sweep full academic year from Sept 1 to +4 weeks ahead!
+        if (!fromDom && allowLearn && (lessons.isNotEmpty() || marks.isNotEmpty())) {
+            val hasDate = DATE_ANY_RE.containsMatchIn(url) || DATE_ANY_RE.containsMatchIn(reqBody)
+            if (hasDate) {
+                val today = LocalDate.now()
+                val yearStart = ScheduleClock.schoolYearStart(today)
+                val weeksBack = ChronoUnit.WEEKS.between(yearStart, today).toInt().coerceIn(4, 42)
+                val dates = lessons.map { it.date }.filter { it.isNotEmpty() }.distinct().size
+                when {
+                    dates >= 2 -> onScheduleRequest?.invoke(url, method, reqBody, 7, -weeksBack, 4)
+                    dates == 1 -> onScheduleRequest?.invoke(url, method, reqBody, 1, -(weeksBack * 7).coerceAtMost(90), 21)
+                    marks.isNotEmpty() -> onScheduleRequest?.invoke(url, method, reqBody, 7, -weeksBack, 2)
+                }
             }
         }
+        return true
     }
 
     private fun parseDomLessons(arr: JsonArray?): List<LessonItem> {
@@ -171,23 +280,33 @@ class VsJsBridge(
         return out.values.toList()
     }
 
-    private fun parseDomMarks(arr: JsonArray?): List<SubjectMarks> {
+    private fun parseDomMarks(arr: JsonArray?, periodTag: String): List<SubjectMarks> {
         if (arr == null) return emptyList()
-        val grouped = LinkedHashMap<String, MutableList<Int>>()
+        val grouped = LinkedHashMap<String, MutableList<MarkRecord>>()
         for (el in arr) {
             val obj = el as? JsonObject ?: continue
             val subject = cleanSubject(obj.prim("subject")) ?: continue
+            val dateStr = parseDate(obj.prim("date"))?.toString() ?: ""
+            val per = obj.prim("period")?.ifBlank { periodTag } ?: periodTag
             val marksArr = obj["marks"] as? JsonArray ?: continue
-            val nums = marksArr.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.toIntOrNull() }
-                .filter { it in 1..5 }
-            if (nums.isNotEmpty()) {
-                val existing = grouped[subject]
-                if (existing == null || nums.size > existing.size) {
-                    grouped[subject] = nums.toMutableList()
+            val list = grouped.getOrPut(subject) { mutableListOf() }
+            marksArr.forEachIndexed { idx, mEl ->
+                val num = (mEl as? JsonPrimitive)?.contentOrNull?.trim()?.toIntOrNull()
+                if (num != null && num in 1..5) {
+                    val recId = if (dateStr.isNotEmpty()) "dom_${dateStr}_$idx" else "dom_${per}_$idx"
+                    list.add(
+                        MarkRecord(
+                            id = recId,
+                            subject = subject,
+                            value = num,
+                            date = dateStr,
+                            period = per
+                        )
+                    )
                 }
             }
         }
-        return grouped.map { (s, list) -> SubjectMarks(s, list) }
+        return grouped.map { (s, recs) -> SubjectMarks(s, recs.map { it.value }, recs) }
     }
 
     private data class Ctx(
@@ -195,7 +314,8 @@ class VsJsBridge(
         val dow: Int?,
         val subject: String?,
         val weekStart: LocalDate?,
-        val parentKey: String?
+        val parentKey: String?,
+        val period: String?
     ) {
         fun resolvedDate(): LocalDate? {
             if (date != null) return date
@@ -212,12 +332,14 @@ class VsJsBridge(
         when (el) {
             is JsonObject -> {
                 val ownSubject = cleanSubject(el.firstString(*SUBJECT_KEYS)) ?: ctx.subject
+                val ownPeriod = el.firstString(*PERIOD_KEYS)?.take(32) ?: ctx.period
                 val own = Ctx(
                     date = el.firstDate(*DATE_KEYS) ?: ctx.date,
                     dow = el.weekday() ?: ctx.dow,
                     subject = ownSubject,
                     weekStart = el.firstDate(*WEEK_START_KEYS) ?: ctx.weekStart,
-                    parentKey = ctx.parentKey
+                    parentKey = ctx.parentKey,
+                    period = ownPeriod
                 )
                 out.add(Node(el, own))
                 for ((k, v) in el) {
@@ -236,7 +358,7 @@ class VsJsBridge(
 
     private fun nodesOf(root: JsonElement, urlDate: LocalDate?): List<Node> {
         val out = mutableListOf<Node>()
-        collect(root, Ctx(urlDate, null, null, null, null), out)
+        collect(root, Ctx(urlDate, null, null, null, null, null), out)
         return out
     }
 
@@ -279,7 +401,7 @@ class VsJsBridge(
 
             val room = obj.firstString("room", "cabinet", "roomName", "auditorium", "classroom", "office") ?: "—"
             val hwText = extractHomeworkTextFromObj(obj)
-            val mark = obj.markString(allowGenericValue = false) ?: extractMarkListFromObj(obj).firstOrNull()?.toString()
+            val mark = obj.markString(allowGenericValue = false) ?: extractMarkRecordsFromObj(obj, subject, date?.toString().orEmpty(), n.ctx.period.orEmpty()).firstOrNull()?.value?.toString()
 
             result[key] = LessonItem(
                 id = "sync_" + Integer.toHexString(key.hashCode()),
@@ -332,32 +454,108 @@ class VsJsBridge(
         return result.values.toList()
     }
 
-    private fun extractMarks(root: JsonElement, url: String): List<SubjectMarks> {
-        val grouped = LinkedHashMap<String, MutableList<Int>>()
+    private fun extractMarks(root: JsonElement, url: String, urlDate: LocalDate?): List<SubjectMarks> {
+        val grouped = LinkedHashMap<String, LinkedHashMap<String, MarkRecord>>()
         val urlIsMarks = url.lowercase().let {
             it.contains("mark") || it.contains("grade") || it.contains("diary") ||
-                it.contains("journal") || it.contains("progress") || it.contains("report")
+                it.contains("journal") || it.contains("progress") || it.contains("report") ||
+                it.contains("result") || it.contains("rating") || it.contains("period")
         }
 
-        for (n in nodesOf(root, null)) {
+        var seq = 0
+        for (n in nodesOf(root, urlDate)) {
             val obj = n.obj
             val subject = cleanSubject(obj.firstString(*SUBJECT_KEYS)) ?: n.ctx.subject ?: continue
+            val dateStr = (obj.firstDate(*DATE_KEYS) ?: n.ctx.resolvedDate())?.toString() ?: ""
+            val period = n.ctx.period.orEmpty()
+            val reason = obj.firstString("comment", "reason", "workType", "controlForm", "lessonTheme", "theme", "typeName")
+                .orEmpty().take(80)
 
-            val listFromArrays = extractMarkListFromObj(obj)
-            if (listFromArrays.isNotEmpty()) {
-                grouped.getOrPut(subject) { mutableListOf() }.addAll(listFromArrays)
+            val fromArrays = extractMarkRecordsFromObj(obj, subject, dateStr, period)
+            if (fromArrays.isNotEmpty()) {
+                val map = grouped.getOrPut(subject) { LinkedHashMap() }
+                for (rec in fromArrays) {
+                    val k = "${rec.date}|${rec.period}|${rec.id}|${rec.value}"
+                    map[k] = rec
+                }
                 continue
             }
 
             val allowVal = urlIsMarks || (n.ctx.parentKey != null && n.ctx.parentKey in MARK_ARRAY_KEYS)
             val single = obj.markString(allowGenericValue = allowVal)
             if (single != null) {
-                parseMarksFromString(single).forEach { v ->
-                    grouped.getOrPut(subject) { mutableListOf() }.add(v)
+                val objId = obj.firstString("id", "markId", "lessonId", "uuid") ?: "${dateStr}_${seq++}"
+                val map = grouped.getOrPut(subject) { LinkedHashMap() }
+                parseMarksFromString(single).forEachIndexed { idx, v ->
+                    val rec = MarkRecord(
+                        id = "${objId}_$idx",
+                        subject = subject,
+                        value = v,
+                        date = dateStr,
+                        period = period,
+                        reason = reason
+                    )
+                    val k = "${rec.date}|${rec.period}|${rec.id}|${rec.value}"
+                    map[k] = rec
                 }
             }
         }
-        return grouped.map { (k, v) -> SubjectMarks(k, v) }.filter { it.marks.isNotEmpty() }
+        return grouped.map { (subj, map) ->
+            val recs = map.values.sortedBy { it.date.ifEmpty { "9999" } }
+            SubjectMarks(subj, recs.map { it.value }, recs)
+        }.filter { it.marks.isNotEmpty() }
+    }
+
+    private fun extractMarkRecordsFromObj(
+        obj: JsonObject,
+        subject: String,
+        fallbackDate: String,
+        fallbackPeriod: String
+    ): List<MarkRecord> {
+        val out = mutableListOf<MarkRecord>()
+        for (k in MARK_ARRAY_KEYS) {
+            val arr = obj[k] as? JsonArray ?: continue
+            arr.forEachIndexed { idx, el ->
+                when (el) {
+                    is JsonPrimitive -> el.contentOrNull?.let { raw ->
+                        parseMarksFromString(raw).forEachIndexed { subIdx, v ->
+                            out.add(
+                                MarkRecord(
+                                    id = "${k}_${fallbackDate}_${idx}_$subIdx",
+                                    subject = subject,
+                                    value = v,
+                                    date = fallbackDate,
+                                    period = fallbackPeriod
+                                )
+                            )
+                        }
+                    }
+                    is JsonObject -> {
+                        val ms = el.markString(allowGenericValue = true)
+                        if (ms != null) {
+                            val d = el.firstDate(*DATE_KEYS)?.toString() ?: fallbackDate
+                            val per = el.firstString(*PERIOD_KEYS)?.take(32) ?: fallbackPeriod
+                            val rsn = el.firstString("comment", "reason", "workType", "controlForm", "typeName").orEmpty().take(80)
+                            val id = el.firstString("id", "markId", "lessonId") ?: "${k}_${d}_$idx"
+                            parseMarksFromString(ms).forEachIndexed { subIdx, v ->
+                                out.add(
+                                    MarkRecord(
+                                        id = "${id}_$subIdx",
+                                        subject = subject,
+                                        value = v,
+                                        date = d,
+                                        period = per,
+                                        reason = rsn
+                                    )
+                                )
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+        return out
     }
 
     private fun extractHomeworkTextFromObj(obj: JsonObject): String {
@@ -397,24 +595,6 @@ class VsJsBridge(
             if (!inner.isNullOrBlank() && inner.length >= 3) out.add(inner)
         }
         return out.distinct()
-    }
-
-    private fun extractMarkListFromObj(obj: JsonObject): List<Int> {
-        val out = mutableListOf<Int>()
-        for (k in MARK_ARRAY_KEYS) {
-            val arr = obj[k] as? JsonArray ?: continue
-            for (el in arr) {
-                when (el) {
-                    is JsonPrimitive -> el.contentOrNull?.let { out.addAll(parseMarksFromString(it)) }
-                    is JsonObject -> {
-                        val ms = el.markString(allowGenericValue = true)
-                        if (ms != null) out.addAll(parseMarksFromString(ms))
-                    }
-                    else -> Unit
-                }
-            }
-        }
-        return out
     }
 
     private fun parseMarksFromString(raw: String): List<Int> {
@@ -533,8 +713,9 @@ class VsJsBridge(
     private fun parseDateStrict(k: String): LocalDate? =
         if (ISO_STRICT.matches(k) || RU_STRICT.matches(k)) parseDate(k) else null
 
-    private fun singleDateIn(url: String): LocalDate? {
-        val found = (ISO_RE.findAll(url).map { it.value } + RU_RE.findAll(url).map { it.value })
+    private fun singleDateIn(text: String): LocalDate? {
+        if (text.isBlank()) return null
+        val found = (ISO_RE.findAll(text).map { it.value } + RU_RE.findAll(text).map { it.value })
             .mapNotNull { parseDate(it) }
             .distinct()
             .toList()
@@ -553,6 +734,7 @@ class VsJsBridge(
     companion object {
         private val ISO_RE = Regex("""(\d{4})-(\d{2})-(\d{2})""")
         private val RU_RE = Regex("""(\d{2})\.(\d{2})\.(\d{4})""")
+        private val DATE_ANY_RE = Regex("""\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4}""")
         private val ISO_STRICT = Regex("""^\d{4}-\d{2}-\d{2}$""")
         private val RU_STRICT = Regex("""^\d{2}\.\d{2}\.\d{4}$""")
         private val TIME_RE = Regex("""(\d{1,2}):(\d{2})""")
@@ -564,8 +746,9 @@ class VsJsBridge(
             "subjectName", "subject_name", "subject", "discipline", "disciplineName",
             "lessonName", "lesson_name", "predmet", "subjectTitle", "courseName", "studySubject"
         )
+        private val PERIOD_KEYS = arrayOf("periodName", "period", "quarter", "termName", "term", "semester", "attestationPeriod")
         private val DATE_KEYS = arrayOf(
-            "date", "lessonDate", "lesson_date", "dayDate", "scheduleDate",
+            "date", "lessonDate", "lesson_date", "dayDate", "scheduleDate", "markDate",
             "startDate", "dateTime", "datetime", "dt"
         )
         private val WEEK_START_KEYS = arrayOf("weekStart", "weekBegin", "startOfWeek", "dateFrom", "dateStart")
@@ -613,12 +796,14 @@ class VsJsBridge(
             }
         }
 
-        fun runSweep(webView: WebView?, url: String, step: Int, from: Int, to: Int) {
+        fun runSweep(webView: WebView?, url: String, method: String, reqBody: String, step: Int, from: Int, to: Int) {
             val wv = webView ?: return
-            val quoted = org.json.JSONObject.quote(url)
+            val qUrl = org.json.JSONObject.quote(url)
+            val qMethod = org.json.JSONObject.quote(method)
+            val qBody = org.json.JSONObject.quote(reqBody)
             wv.post {
                 wv.evaluateJavascript(
-                    "window.__vsSweep && window.__vsSweep(" + quoted + "," + step + "," + from + "," + to + ")",
+                    "window.__vsSweep && window.__vsSweep(" + qUrl + "," + qMethod + "," + qBody + "," + step + "," + from + "," + to + ")",
                     null
                 )
             }
@@ -631,10 +816,10 @@ class VsJsBridge(
             }
         }
 
-        fun runFullSync(webView: WebView?) {
+        fun runFullYearSync(webView: WebView?) {
             val wv = webView ?: return
             wv.post {
-                wv.evaluateJavascript("window.__vsFullSync && window.__vsFullSync()", null)
+                wv.evaluateJavascript("window.__vsFullYearSync && window.__vsFullYearSync()", null)
             }
         }
 
@@ -644,10 +829,15 @@ class VsJsBridge(
                 window.__vsDiaryHooked = true;
                 window.__vsHdr = {};
                 window.__vsSwept = {};
+                window.__vsApiHit = false;
 
                 function isSchoolHost() {
                     var h = (location.hostname || '').toLowerCase();
                     return h.indexOf('belregion.ru') !== -1 || h.indexOf('vsopen.ru') !== -1;
+                }
+
+                function resolveUrl(u) {
+                    try { return new URL(String(u || ''), location.href).href; } catch (e) { return String(u || ''); }
                 }
 
                 function headersToObj(h) {
@@ -661,12 +851,20 @@ class VsJsBridge(
                     return o;
                 }
 
-                function sendJson(url, txt) {
+                function sendJson(method, url, reqBody, hdrs, txt) {
                     try {
                         if (!window.VsBridge || !txt) return;
                         var t = txt.trim();
                         if ((t[0] === '{' || t[0] === '[') && t.length > 4) {
-                            window.VsBridge.onNetworkPayload(String(url || location.href), t);
+                            var abs = resolveUrl(url);
+                            window.__vsApiHit = true;
+                            window.VsBridge.onNetworkPayloadEx(
+                                String(method || 'GET'),
+                                abs,
+                                String(reqBody || ''),
+                                JSON.stringify(hdrs || {}),
+                                t
+                            );
                         }
                     } catch (e) {}
                 }
@@ -675,15 +873,22 @@ class VsJsBridge(
                 if (origFetch) {
                     window.fetch = async function() {
                         var args = Array.prototype.slice.call(arguments);
+                        var url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+                        var init = args[1] || {};
+                        var method = (init.method || (args[0] && args[0].method) || 'GET').toUpperCase();
+                        var reqBody = '';
+                        try {
+                            if (typeof init.body === 'string') reqBody = init.body;
+                        } catch (e) {}
                         var hdr0 = {};
-                        try { hdr0 = headersToObj((args[1] && args[1].headers) || (args[0] && args[0].headers)); } catch (e) {}
+                        try { hdr0 = headersToObj(init.headers || (args[0] && args[0].headers)); } catch (e) {}
                         var resp = await origFetch.apply(this, args);
                         try {
                             if (isSchoolHost()) {
-                                var url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
-                                window.__vsHdr[url] = hdr0;
+                                var abs = resolveUrl(url);
+                                window.__vsHdr[abs] = hdr0;
                                 resp.clone().text().then(function(txt) {
-                                    sendJson(url, txt);
+                                    sendJson(method, abs, reqBody, hdr0, txt);
                                 }).catch(function() {});
                             }
                         } catch (e) {}
@@ -695,7 +900,8 @@ class VsJsBridge(
                 var origSend = XMLHttpRequest.prototype.send;
                 var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
                 XMLHttpRequest.prototype.open = function(method, url) {
-                    this.__vsUrl = url || '';
+                    this.__vsMethod = (method || 'GET').toUpperCase();
+                    this.__vsUrl = resolveUrl(url || '');
                     this.__vsH = {};
                     return origOpen.apply(this, arguments);
                 };
@@ -703,13 +909,14 @@ class VsJsBridge(
                     try { this.__vsH[k] = v; } catch (e) {}
                     return origSetHeader.apply(this, arguments);
                 };
-                XMLHttpRequest.prototype.send = function() {
+                XMLHttpRequest.prototype.send = function(bodyArg) {
+                    var reqBody = (typeof bodyArg === 'string') ? bodyArg : '';
                     this.addEventListener('load', function() {
                         try {
                             if (isSchoolHost()) {
                                 var txt = this.responseText || '';
                                 window.__vsHdr[this.__vsUrl || ''] = this.__vsH || {};
-                                sendJson(this.__vsUrl || location.href, txt);
+                                sendJson(this.__vsMethod || 'GET', this.__vsUrl || location.href, reqBody, this.__vsH || {}, txt);
                             }
                         } catch (e) {}
                     });
@@ -718,8 +925,9 @@ class VsJsBridge(
 
                 function pad(n) { return (n < 10 ? '0' : '') + n; }
                 var DATE_RE = /(\d{4})-(\d{2})-(\d{2})|(\d{2})\.(\d{2})\.(\d{4})/g;
-                function shiftUrl(u, days) {
-                    return u.replace(DATE_RE, function(m, y, mo, d, d2, mo2, y2) {
+                function shiftDates(str, days) {
+                    if (!str) return str;
+                    return str.replace(DATE_RE, function(m, y, mo, d, d2, mo2, y2) {
                         var iso = !!y;
                         var dt = iso ? new Date(Date.UTC(+y, +mo - 1, +d)) : new Date(Date.UTC(+y2, +mo2 - 1, +d2));
                         dt.setUTCDate(dt.getUTCDate() + days);
@@ -728,23 +936,37 @@ class VsJsBridge(
                     });
                 }
 
-                window.__vsSweep = function(url, step, from, to) {
+                window.__vsSweep = function(url, method, reqBody, step, from, to) {
                     try {
-                        var tpl = url.replace(DATE_RE, 'D');
-                        if (tpl === url || window.__vsSwept[tpl]) return;
+                        var tpl = (method || 'GET') + '|' + url.replace(DATE_RE, 'D') + '|' + (reqBody || '').replace(DATE_RE, 'D');
+                        if (tpl === ((method || 'GET') + '|' + url + '|' + (reqBody || ''))) return;
+                        if (window.__vsSwept[tpl]) return;
                         window.__vsSwept[tpl] = true;
+
                         var hdrs = window.__vsHdr[url] || {};
                         var list = [];
                         for (var k = from; k <= to; k++) { if (k !== 0) list.push(k); }
                         var i = 0;
+                        var total = list.length;
+
                         function next() {
-                            if (i >= list.length) return;
-                            var u = shiftUrl(url, list[i++] * step);
+                            if (i >= total) {
+                                try { if (window.VsBridge) window.VsBridge.onCrawlStatus('Загружен весь год (' + total + ' пер.)'); } catch (e) {}
+                                return;
+                            }
+                            var shift = list[i++] * step;
+                            var u2 = shiftDates(url, shift);
+                            var b2 = shiftDates(reqBody || '', shift);
                             try {
-                                var p = window.fetch(u, { credentials: 'include', headers: hdrs });
+                                if (window.VsBridge && (i % 3 === 1 || i === total)) {
+                                    window.VsBridge.onCrawlStatus('Загружаю прошлые недели: ' + i + '/' + total + '...');
+                                }
+                                var opts = { method: method || 'GET', credentials: 'include', headers: hdrs };
+                                if (b2 && (method === 'POST' || method === 'PUT')) opts.body = b2;
+                                var p = window.fetch(u2, opts);
                                 if (p && p.catch) p.catch(function() {});
                             } catch (e) {}
-                            setTimeout(next, 280);
+                            setTimeout(next, 210);
                         }
                         next();
                     } catch (e) {}
@@ -796,11 +1018,20 @@ class VsJsBridge(
                     return '';
                 }
 
+                function detectActivePeriod() {
+                    var els = document.querySelectorAll('[aria-selected="true"], .active, select option:checked');
+                    for (var i = 0; i < els.length; i++) {
+                        var t = (els[i].innerText || els[i].textContent || '').trim();
+                        if (/(четверт|полугод|триместр|модуль|год)/i.test(t) && t.length < 30) return t;
+                    }
+                    return '';
+                }
+
                 function scrapeNextData() {
                     try {
                         var nd = document.getElementById('__NEXT_DATA__');
                         if (nd && nd.textContent && nd.textContent.length > 20) {
-                            sendJson(location.href + '#__NEXT_DATA__', nd.textContent);
+                            sendJson('GET', location.href + '#__NEXT_DATA__', '', {}, nd.textContent);
                         }
                     } catch (e) {}
                 }
@@ -808,17 +1039,9 @@ class VsJsBridge(
                 function scrapeDomData() {
                     var lessons = [];
                     var homework = [];
-                    var marksMap = {};
+                    var marksList = [];
+                    var periodLabel = detectActivePeriod();
 
-                    function addMarks(subj, list) {
-                        if (!subj || !list || !list.length) return;
-                        var key = subj.trim();
-                        if (!marksMap[key] || list.length > marksMap[key].length) {
-                            marksMap[key] = list;
-                        }
-                    }
-
-                    // 1. Tables (оценки, итоги, расписание таблицей)
                     var tables = document.querySelectorAll('table');
                     tables.forEach(function(tbl) {
                         var rows = tbl.querySelectorAll('tr');
@@ -838,11 +1061,11 @@ class VsJsBridge(
                             var foundMarks = [];
                             for (var j = subjIdx + 1; j < cells.length; j++) {
                                 var cell = cells[j];
-                                if (/^\d+[.,]\d{1,2}$/.test(cell)) continue; // средний балл
+                                if (/^\d+[.,]\d{1,2}$/.test(cell)) continue;
                                 var tokens = cell.split(/[\s,;/]+/);
                                 var cellMarks = [];
                                 var allLookMark = tokens.length > 0 && tokens.every(function(tok) {
-                                    return /^[1-5][+-]?$/.test(tok) || /^(н|б|от|уп|п)$/i.test(tok);
+                                    return /^[1-5][+-]?$/.test(tok) || /^(н|б|от|уп|п|н\/а)$/i.test(tok);
                                 });
                                 if (allLookMark) {
                                     tokens.forEach(function(tok) {
@@ -852,12 +1075,11 @@ class VsJsBridge(
                                 if (cellMarks.length) foundMarks = foundMarks.concat(cellMarks);
                             }
                             if (foundMarks.length >= 1) {
-                                addMarks(subj, foundMarks);
+                                marksList.push({ subject: subj, marks: foundMarks, date: '', period: periodLabel });
                             }
                         });
                     });
 
-                    // 2. Visible text line-by-line parser (работает для любых React-карточек/списков!)
                     var rawText = (document.body && document.body.innerText) ? document.body.innerText : '';
                     if (window.VsBridge && rawText.length > 20) {
                         window.VsBridge.onDomText(location.href, rawText.slice(0, 15000));
@@ -893,7 +1115,6 @@ class VsJsBridge(
 
                         if (!subj) continue;
 
-                        // Check surrounding lines for time, room, homework, marks
                         var room = '';
                         var hw = '';
                         var rowMarks = [];
@@ -919,7 +1140,7 @@ class VsJsBridge(
                             var rm = nxt.match(/(?:каб\.?|к\.?|ауд\.?)\s*([0-9а-яa-z/-]{1,8})/i);
                             if (rm && !room) { room = rm[1]; continue; }
 
-                            if (/^[1-5]([+-]?)(?:\s+[1-5][+-]?)*$/.test(nxt) && nxt.length <= 20) {
+                            if (/^[1-5]([+-]?)(?:\s+[1-5][+-]?)*$/.test(nxt) && nxt.length <= 24) {
                                 nxt.split(/\s+/).forEach(function(tok) {
                                     if (/^[1-5]/.test(tok)) rowMarks.push(parseInt(tok[0], 10));
                                 });
@@ -938,7 +1159,7 @@ class VsJsBridge(
                         }
 
                         if (rowMarks.length > 0) {
-                            addMarks(subj, rowMarks);
+                            marksList.push({ subject: subj, marks: rowMarks, date: curDate, period: periodLabel });
                         }
 
                         if (startT || num > 0 || curDate) {
@@ -966,17 +1187,14 @@ class VsJsBridge(
                         }
                     }
 
-                    var marksArr = Object.keys(marksMap).map(function(k) {
-                        return { subject: k, marks: marksMap[k] };
-                    });
-
-                    if (lessons.length || homework.length || marksArr.length) {
+                    if (lessons.length || homework.length || marksList.length) {
                         var payload = JSON.stringify({
                             __domPayload: true,
                             url: location.href,
+                            period: periodLabel,
                             lessons: lessons,
                             homework: homework,
-                            marks: marksArr
+                            marks: marksList
                         });
                         if (window.VsBridge) window.VsBridge.onDomScraped(payload);
                     }
@@ -988,7 +1206,64 @@ class VsJsBridge(
                     scrapeDomData();
                 };
 
-                window.__vsFullSync = function() {
+                function sleep(ms) { return new Promise(function(r) { setTimeout(r, ms); }); }
+
+                function findPrevWeekButton() {
+                    var btns = document.querySelectorAll('button, a');
+                    for (var i = 0; i < btns.length; i++) {
+                        var b = btns[i];
+                        var aria = (b.getAttribute('aria-label') || b.getAttribute('title') || '').toLowerCase();
+                        var txt = (b.innerText || '').trim().toLowerCase();
+                        if (aria.indexOf('пред') !== -1 || aria.indexOf('назад') !== -1 || aria.indexOf('prev') !== -1 ||
+                            txt === '<' || txt === '←' || txt === '‹' || txt.indexOf('пред. нед') !== -1) {
+                            return b;
+                        }
+                    }
+                    return null;
+                }
+
+                async function switchAllPeriodsOnPage(report) {
+                    // 1. Native <select> dropdowns for quarters/semesters
+                    var selects = document.querySelectorAll('select');
+                    for (var s = 0; s < selects.length; s++) {
+                        var sel = selects[s];
+                        var opts = sel.options || [];
+                        var isPeriod = false;
+                        for (var o = 0; o < opts.length; o++) {
+                            if (/(четверт|полугод|триместр|год|период)/i.test(opts[o].text || '')) { isPeriod = true; break; }
+                        }
+                        if (!isPeriod) continue;
+                        for (var o2 = 0; o2 < opts.length; o2++) {
+                            sel.selectedIndex = o2;
+                            sel.dispatchEvent(new Event('change', { bubbles: true }));
+                            report('Период: ' + (opts[o2].text || '').trim());
+                            await sleep(1400);
+                            window.__vsScrapeNow();
+                        }
+                    }
+
+                    // 2. Period tabs/buttons (1 четверть, 2 четверть, 1 полугодие, Год...)
+                    var periodBtns = [];
+                    var seen = {};
+                    document.querySelectorAll('button, [role="tab"], a').forEach(function(el) {
+                        var t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                        if (t.length > 0 && t.length <= 24 && !seen[t.toLowerCase()] &&
+                            /((1|2|3|4|i|ii|iii|iv)\s*(четв|полугод|трим|мод)|итогов|все оценки|за год)/i.test(t)) {
+                            seen[t.toLowerCase()] = true;
+                            periodBtns.push({ el: el, label: t });
+                        }
+                    });
+                    for (var p = 0; p < periodBtns.length; p++) {
+                        try {
+                            report('Период: ' + periodBtns[p].label);
+                            periodBtns[p].el.click();
+                        } catch (e) {}
+                        await sleep(1600);
+                        window.__vsScrapeNow();
+                    }
+                }
+
+                window.__vsFullYearSync = async function() {
                     if (!isSchoolHost()) return;
                     if (window.__vsCrawling) return;
                     window.__vsCrawling = true;
@@ -997,78 +1272,81 @@ class VsJsBridge(
                         try { if (window.VsBridge) window.VsBridge.onCrawlStatus(s); } catch (e) {}
                     }
 
-                    report('Сканирую текущую страницу...');
-                    window.__vsScrapeNow();
+                    try {
+                        report('Сканирую текущую страницу...');
+                        window.__vsScrapeNow();
 
-                    // If we are on /services hub, auto-click into Электронный дневник
-                    if (location.pathname.indexOf('/services') !== -1) {
-                        var links = Array.prototype.slice.call(document.querySelectorAll('a, button'));
-                        for (var i = 0; i < links.length; i++) {
-                            var t = (links[i].innerText || '').toLowerCase();
-                            var hr = (links[i].getAttribute('href') || '').toLowerCase();
-                            if (hr.indexOf('diary') !== -1 || t.indexOf('дневник') !== -1) {
-                                report('Открываю дневник...');
-                                links[i].click();
-                                window.__vsCrawling = false;
-                                setTimeout(function() { window.__vsFullSync(); }, 3000);
-                                return;
+                        // If on /services hub, open Электронный дневник
+                        if (location.pathname.indexOf('/services') !== -1) {
+                            var links = document.querySelectorAll('a, button');
+                            for (var i = 0; i < links.length; i++) {
+                                var t = (links[i].innerText || '').toLowerCase();
+                                var hr = (links[i].getAttribute('href') || '').toLowerCase();
+                                if (hr.indexOf('diary') !== -1 || t.indexOf('дневник') !== -1) {
+                                    report('Открываю дневник...');
+                                    links[i].click();
+                                    await sleep(3000);
+                                    window.__vsScrapeNow();
+                                    break;
+                                }
                             }
                         }
-                    }
 
-                    // Collect navigation tabs/links on the diary page (Дневник, Оценки, Итоги, ДЗ, Расписание)
-                    var keywords = ['оценк', 'итог', 'успеваем', 'домашн', 'дз', 'расписан', 'дневник'];
-                    var targets = [];
-                    var seenText = {};
-                    var els = document.querySelectorAll('a, button, [role="tab"]');
-                    els.forEach(function(el) {
-                        var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
-                        var low = txt.toLowerCase();
-                        if (!txt || txt.length > 32 || seenText[low]) return;
-                        for (var k = 0; k < keywords.length; k++) {
-                            if (low.indexOf(keywords[k]) !== -1) {
-                                seenText[low] = true;
-                                targets.push({ el: el, label: txt });
-                                break;
+                        // Visit all main sections: Оценки, Итоги, ДЗ, Расписание, Дневник
+                        var keywords = ['оценк', 'итог', 'успеваем', 'домашн', 'дз', 'расписан', 'дневник'];
+                        var targets = [];
+                        var seenText = {};
+                        document.querySelectorAll('a, button, [role="tab"]').forEach(function(el) {
+                            var txt = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                            var low = txt.toLowerCase();
+                            if (!txt || txt.length > 32 || seenText[low]) return;
+                            for (var k = 0; k < keywords.length; k++) {
+                                if (low.indexOf(keywords[k]) !== -1) {
+                                    seenText[low] = true;
+                                    targets.push({ el: el, label: txt });
+                                    break;
+                                }
+                            }
+                        });
+
+                        for (var tIdx = 0; tIdx < targets.length; tIdx++) {
+                            var item = targets[tIdx];
+                            try {
+                                report('Раздел: ' + item.label + '...');
+                                item.el.click();
+                            } catch (e) {}
+                            await sleep(2000);
+                            window.__vsScrapeNow();
+                            await switchAllPeriodsOnPage(report);
+                        }
+
+                        // If API sweep wasn't triggered automatically via URL/body dates, walk past weeks via UI buttons!
+                        if (Object.keys(window.__vsSwept).length === 0) {
+                            for (var w = 1; w <= 14; w++) {
+                                var prevBtn = findPrevWeekButton();
+                                if (!prevBtn || prevBtn.disabled) break;
+                                report('Листаю прошлые недели: -' + w + '...');
+                                prevBtn.click();
+                                await sleep(1300);
+                                window.__vsScrapeNow();
                             }
                         }
-                    });
 
-                    var step = 0;
-                    function visitNext() {
-                        if (step >= targets.length) {
-                            window.__vsScrapeNow();
-                            report('Полная синхронизация завершена');
-                            window.__vsCrawling = false;
-                            return;
-                        }
-                        var item = targets[step++];
-                        try {
-                            report('Копирую раздел: ' + item.label + '...');
-                            item.el.click();
-                        } catch (e) {}
-                        setTimeout(function() {
-                            window.__vsScrapeNow();
-                            setTimeout(visitNext, 600);
-                        }, 2200);
-                    }
-
-                    if (targets.length > 0) {
-                        setTimeout(visitNext, 800);
-                    } else {
-                        report('Страница скопирована');
+                        report('Полная синхронизация за год завершена');
+                    } catch (e) {
+                        report('Синхронизация завершена');
+                    } finally {
                         window.__vsCrawling = false;
                     }
                 };
 
-                // Auto-scrape on SPA route changes & DOM settles
                 var scrapeTimer = null;
                 function scheduleScrape(ms) {
                     if (!isSchoolHost()) return;
                     if (scrapeTimer) clearTimeout(scrapeTimer);
                     scrapeTimer = setTimeout(function() {
                         window.__vsScrapeNow();
-                    }, ms || 1800);
+                    }, ms || 1600);
                 }
 
                 ['pushState', 'replaceState'].forEach(function(fn) {
@@ -1076,15 +1354,15 @@ class VsJsBridge(
                     if (orig) {
                         history[fn] = function() {
                             var r = orig.apply(this, arguments);
-                            scheduleScrape(2000);
+                            scheduleScrape(1800);
                             return r;
                         };
                     }
                 });
-                window.addEventListener('popstate', function() { scheduleScrape(1800); });
+                window.addEventListener('popstate', function() { scheduleScrape(1600); });
                 window.addEventListener('load', function() {
-                    scheduleScrape(1600);
-                    setTimeout(function() { window.__vsScrapeNow(); }, 4000);
+                    scheduleScrape(1500);
+                    setTimeout(function() { window.__vsScrapeNow(); }, 3800);
                 });
 
                 if (isSchoolHost() && location.pathname.indexOf('login') === -1 && location.pathname.indexOf('/auth') === -1) {
