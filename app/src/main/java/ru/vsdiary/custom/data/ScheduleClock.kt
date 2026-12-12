@@ -23,6 +23,12 @@ object ScheduleClock {
         LocalTime.parse(str.trim(), timeFmt)
     }.getOrNull()
 
+
+    fun schoolYearStart(today: LocalDate = LocalDate.now()): LocalDate {
+        val yr = if (today.monthValue >= 9) today.year else today.year - 1
+        return LocalDate.of(yr, 9, 1)
+    }
+
     fun todayIndex(): Int {
         val dow = LocalDate.now().dayOfWeek
         return if (dow == DayOfWeek.SUNDAY) 1 else dow.value
