@@ -12,6 +12,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,14 +21,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Sync
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -44,16 +55,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.launch
 import ru.vsdiary.custom.data.DiaryRepository
 import ru.vsdiary.custom.data.SyncLogEntry
 import ru.vsdiary.custom.sync.VsJsBridge
 
-private const val VS_URL = "https://vs.belregion.ru/services"
+private const val VS_DIARY_URL = "https://vs.belregion.ru/schools/diary"
 private const val CHROME_UA =
     "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
@@ -65,8 +79,9 @@ fun SyncWebViewScreen(
     onClose: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
     var progress by remember { mutableFloatStateOf(0f) }
-    var statusText by remember { mutableStateOf("Войди через Госуслуги 1 раз — куки сохранятся") }
+    var statusText by remember { mutableStateOf("Войди через Госуслуги 1 раз и жми «Всё скопировать»") }
     var showLogs by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
@@ -79,19 +94,19 @@ fun SyncWebViewScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             IconButton(onClick = onClose) {
                 Icon(Icons.Rounded.Close, contentDescription = "Close", tint = Color.White)
             }
-            Column(modifier = Modifier.weight(1f).padding(horizontal = 6.dp)) {
+            Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
                 Text(
-                    text = "Виртуальная школа · v1.0.2",
+                    text = "Виртуальная школа · v1.0.3",
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 15.sp
+                    fontSize = 14.sp
                 )
                 Text(
                     text = statusText,
@@ -112,6 +127,71 @@ fun SyncWebViewScreen(
             }
         }
 
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                onClick = {
+                    statusText = "Запущена полная синхронизация..."
+                    VsJsBridge.runFullSync(webViewRef)
+                },
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.secondary
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.Sync, contentDescription = null, tint = Color.Black, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Всё скопировать", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+
+            Surface(
+                onClick = {
+                    statusText = "Считываю открытый экран..."
+                    VsJsBridge.scrapeNow(webViewRef)
+                },
+                shape = CircleShape,
+                color = Color(0xFF1F1F24)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = null, tint = Color.White, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Эта стр.", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                }
+            }
+
+            Surface(
+                onClick = {
+                    scope.launch {
+                        repo.clearSyncedData()
+                        statusText = "Старые данные и мусор очищены"
+                    }
+                },
+                shape = CircleShape,
+                color = Color(0xFF1F1F24)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, tint = Color(0xFFFF6B6B), modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text("Сброс", color = Color(0xFFFF6B6B), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                }
+            }
+        }
+
         if (progress in 0.01f..0.99f) {
             LinearProgressIndicator(
                 progress = { progress },
@@ -129,12 +209,30 @@ fun SyncWebViewScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 item {
-                    Text(
-                        text = "Перехваченные JSON-ответы (${logs.size})",
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Логи и дамп (${logs.size})",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp
+                        )
+                        Button(
+                            onClick = {
+                                val dump = repo.readFullDump()
+                                clipboard.setText(AnnotatedString(dump))
+                                statusText = "Дамп скопирован (${dump.length} симв.)"
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.secondary)
+                        ) {
+                            Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = Color.Black, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Копировать дамп", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
                 }
                 items(logs) { entry ->
                     Surface(
@@ -180,8 +278,16 @@ fun SyncWebViewScreen(
                         settings.setSupportMultipleWindows(false)
                         settings.userAgentString = CHROME_UA
 
+                        val wv = this
                         addJavascriptInterface(
-                            VsJsBridge(repo, scope) { msg -> statusText = msg },
+                            VsJsBridge(
+                                repo = repo,
+                                scope = scope,
+                                onScheduleUrl = { url, step, from, to ->
+                                    VsJsBridge.runSweep(wv, url, step, from, to)
+                                },
+                                onStatus = { msg -> statusText = msg }
+                            ),
                             "VsBridge"
                         )
                         VsJsBridge.installDocumentStartHook(this)
@@ -200,7 +306,6 @@ fun SyncWebViewScreen(
                                 val uri = request?.url ?: return false
                                 val url = uri.toString()
                                 val host = uri.host.orEmpty()
-                                // Сайт школы редиректит на http://... — поднимаем до https://
                                 if (url.startsWith("http://") &&
                                     (host.endsWith("belregion.ru") || host.endsWith("vsopen.ru"))
                                 ) {
@@ -238,7 +343,6 @@ fun SyncWebViewScreen(
                                     if (failed.startsWith("http://") &&
                                         (host.endsWith("belregion.ru") || host.endsWith("vsopen.ru"))
                                     ) {
-                                        // ERR_CLEARTEXT_NOT_PERMITTED и подобные: пробуем https
                                         view?.loadUrl("https://" + failed.removePrefix("http://"))
                                         return
                                     }
@@ -251,16 +355,17 @@ fun SyncWebViewScreen(
                                 CookieManager.getInstance().flush()
                                 view?.evaluateJavascript(VsJsBridge.INJECT_HOOK_JS, null)
                                 if (url != null &&
-                                    url.contains("vs.belregion.ru") &&
+                                    (url.contains("belregion.ru") || url.contains("vsopen.ru")) &&
                                     !url.contains("/auth/") &&
                                     !url.contains("login")
                                 ) {
-                                    statusText = "Авторизовано · куки сохранены"
+                                    statusText = "Авторизовано · жми «Всё скопировать»"
+                                    view?.postDelayed({ VsJsBridge.scrapeNow(view) }, 1600L)
                                 }
                             }
                         }
 
-                        loadUrl(VS_URL)
+                        loadUrl(VS_DIARY_URL)
                         webViewRef = this
                     }
                 }
