@@ -28,9 +28,35 @@ object ScheduleClock {
         return if (dow == DayOfWeek.SUNDAY) 1 else dow.value
     }
 
+    /** Уроки на конкретную дату: по полю date, а для старых данных без даты — по дню недели. */
+    fun lessonsOn(all: List<LessonItem>, date: LocalDate): List<LessonItem> {
+        val iso = date.toString()
+        val dow = date.dayOfWeek.value
+        val hasDated = all.any { it.date.isNotEmpty() }
+        return all.filter { l ->
+            when {
+                l.date.isNotEmpty() -> l.date == iso
+                l.id.startsWith("ls_") -> l.dayOfWeek == dow
+                else -> !hasDated && l.dayOfWeek == dow
+            }
+        }.sortedBy { it.number }
+    }
+
+    /** Подпись срока ДЗ и число дней (для сортировки и цвета). */
+    fun dueLabel(date: LocalDate, today: LocalDate = LocalDate.now()): Pair<String, Int> {
+        val d = ChronoUnit.DAYS.between(today, date).toInt()
+        val label = when {
+            d == 0 -> "сегодня"
+            d == 1 -> "завтра"
+            d == -1 -> "вчера"
+            d in 2..6 -> "$d дн"
+            else -> date.format(DateTimeFormatter.ofPattern("dd.MM"))
+        }
+        return label to d.coerceIn(0, 60)
+    }
+
     fun evaluate(allLessons: List<LessonItem>, now: LocalTime = LocalTime.now()): ActiveLessonStatus {
-        val day = todayIndex()
-        val today = allLessons.filter { it.dayOfWeek == day }.sortedBy { it.number }
+        val today = lessonsOn(allLessons, LocalDate.now())
         if (today.isEmpty()) {
             return ActiveLessonStatus(
                 todayLessons = emptyList(),
