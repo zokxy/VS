@@ -39,7 +39,8 @@ data class LessonItem(
     val endTime: String,
     val iconKey: String = "book",
     val homework: String = "",
-    val mark: String = ""
+    val mark: String = "",
+    val date: String = ""
 )
 
 @Serializable
@@ -50,7 +51,8 @@ data class HomeworkItem(
     val task: String,
     val dueLabel: String,
     val daysLeft: Int,
-    val completed: Boolean = false
+    val completed: Boolean = false,
+    val date: String = ""
 )
 
 @Serializable
