@@ -22,18 +22,14 @@ import java.util.concurrent.atomic.AtomicLong
 
 enum class SyncResult { OK, NEEDS_LOGIN, NO_DATA }
 
-/**
- * Фоновая синхронизация без экрана: невидимый WebView открывает Виртуальную школу
- * с уже сохранёнными куками, перехватчик забирает JSON и обновляет данные и виджет.
- */
 object HeadlessSync {
-    private const val VS_URL = "https://vs.belregion.ru/services"
+    private const val VS_DIARY_URL = "https://vs.belregion.ru/schools/diary"
     private const val UA =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-    private const val TIMEOUT_MS = 45_000L
+    private const val TIMEOUT_MS = 50_000L
     private const val STEP_MS = 500L
-    private const val QUIET_MS = 5_000L
-    private const val SWEEP_EVERY_MS = 6 * 60 * 60 * 1000L
+    private const val QUIET_MS = 7_000L
+    private const val SWEEP_EVERY_MS = 4 * 60 * 60 * 1000L
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun run(context: Context, repo: DiaryRepository): SyncResult =
@@ -41,6 +37,7 @@ object HeadlessSync {
             val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             val gotData = AtomicBoolean(false)
             val lastData = AtomicLong(0L)
+            val crawlStarted = AtomicBoolean(false)
             val prefs = context.applicationContext.getSharedPreferences("vs_sync", Context.MODE_PRIVATE)
             val allowSweep = System.currentTimeMillis() - prefs.getLong("last_sweep", 0L) > SWEEP_EVERY_MS
             val webView = WebView(context.applicationContext)
@@ -104,10 +101,16 @@ object HeadlessSync {
                     override fun onPageFinished(view: WebView?, url: String?) {
                         CookieManager.getInstance().flush()
                         view?.evaluateJavascript(VsJsBridge.INJECT_HOOK_JS, null)
+                        val u = url.orEmpty()
+                        val isSchool = (u.contains("belregion.ru") || u.contains("vsopen.ru")) &&
+                            !u.contains("/auth/") && !u.contains("login")
+                        if (isSchool && crawlStarted.compareAndSet(false, true)) {
+                            view?.postDelayed({ VsJsBridge.runFullSync(view) }, 2200L)
+                        }
                     }
                 }
 
-                webView.loadUrl(VS_URL)
+                webView.loadUrl(VS_DIARY_URL)
 
                 var waited = 0L
                 while (waited < TIMEOUT_MS) {
