@@ -25,6 +25,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CalendarMonth
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Palette
@@ -34,6 +37,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,6 +50,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -70,6 +76,7 @@ import ru.vsdiary.custom.ui.components.DotMatrixClock
 import ru.vsdiary.custom.ui.components.HomeworkBubbleCluster
 import ru.vsdiary.custom.ui.components.WidgetPreviewCard
 import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.time.temporal.WeekFields
 import java.util.Locale
@@ -497,15 +504,26 @@ private fun HomeworkTabContent(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun LessonsTabContent(
     state: DiaryState,
     accent: Color,
     onDelete: (String) -> Unit
 ) {
-    var selectedDay by remember { mutableIntStateOf(ScheduleClock.todayIndex()) }
-    val days = listOf(1 to "Пн", 2 to "Вт", 3 to "Ср", 4 to "Чт", 5 to "Пт", 6 to "Сб")
-    val dayLessons = state.lessons.filter { it.dayOfWeek == selectedDay }.sortedBy { it.number }
+    val today = LocalDate.now()
+    var selectedDate by remember {
+        mutableStateOf(if (today.dayOfWeek == java.time.DayOfWeek.SUNDAY) today.plusDays(1) else today)
+    }
+    var showPicker by remember { mutableStateOf(false) }
+    val ruLoc = Locale("ru")
+    val monday = selectedDate.minusDays((selectedDate.dayOfWeek.value - 1).toLong())
+    val weekDays = (0..5).map { monday.plusDays(it.toLong()) }
+    val dayLessons = ScheduleClock.lessonsOn(state.lessons, selectedDate)
+    val hasDated = state.lessons.any { it.date.isNotEmpty() }
+    val dateLabel = selectedDate
+        .format(DateTimeFormatter.ofPattern("EEEE, d MMMM", ruLoc))
+        .replaceFirstChar { it.uppercase() }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -513,36 +531,103 @@ private fun LessonsTabContent(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Text(
-                text = "Уроки",
-                fontSize = 26.sp,
-                fontWeight = FontWeight.Bold,
-                color = MaterialTheme.colorScheme.onBackground
-            )
-            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Уроки",
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.weight(1f)
+                )
+                if (selectedDate != today) {
+                    TextButton(onClick = { selectedDate = today }) { Text("Сегодня") }
+                }
+                IconButton(onClick = { showPicker = true }) {
+                    Icon(
+                        Icons.Rounded.CalendarMonth,
+                        contentDescription = "Выбрать дату",
+                        tint = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                IconButton(onClick = { selectedDate = selectedDate.minusWeeks(1) }) {
+                    Icon(
+                        Icons.Rounded.ChevronLeft,
+                        contentDescription = "Предыдущая неделя",
+                        tint = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+                Text(
+                    text = dateLabel,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp
+                )
+                IconButton(onClick = { selectedDate = selectedDate.plusWeeks(1) }) {
+                    Icon(
+                        Icons.Rounded.ChevronRight,
+                        contentDescription = "Следующая неделя",
+                        tint = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                days.forEach { (num, label) ->
-                    val active = selectedDay == num
+                weekDays.forEach { d ->
+                    val active = d == selectedDate
+                    val isToday = d == today
                     Box(
                         modifier = Modifier
-                            .size(46.dp)
-                            .clip(CircleShape)
+                            .width(46.dp)
+                            .height(56.dp)
+                            .clip(RoundedCornerShape(23.dp))
                             .background(if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface)
-                            .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
-                            .clickable { selectedDay = num },
+                            .border(
+                                1.dp,
+                                if (isToday && !active) accent else MaterialTheme.colorScheme.outline,
+                                RoundedCornerShape(23.dp)
+                            )
+                            .clickable { selectedDate = d },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = label,
-                            color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 13.sp
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = d.dayOfWeek.getDisplayName(TextStyle.SHORT, ruLoc)
+                                    .replaceFirstChar { it.uppercase() },
+                                color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                fontSize = 11.sp
+                            )
+                            Text(
+                                text = d.dayOfMonth.toString(),
+                                color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp
+                            )
+                        }
                     }
                 }
+            }
+        }
+
+        if (dayLessons.isEmpty()) {
+            item {
+                Text(
+                    text = if (hasDated) "На эту дату уроков нет или она ещё не синхронизирована" else "Уроков нет",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(top = 24.dp)
+                )
             }
         }
 
@@ -580,10 +665,19 @@ private fun LessonsTabContent(
                             fontSize = 15.sp
                         )
                         Text(
-                            text = "${lesson.startTime} – ${lesson.endTime}  ·  каб. ${lesson.room}",
+                            text = "${lesson.startTime} – ${lesson.endTime}  ·  каб. ${lesson.room}" +
+                                if (lesson.mark.isNotBlank()) "  ·  оценка ${lesson.mark}" else "",
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontSize = 12.sp
                         )
+                        if (lesson.homework.isNotBlank()) {
+                            Text(
+                                text = "ДЗ: ${lesson.homework}",
+                                color = accent,
+                                fontSize = 12.sp,
+                                maxLines = 2
+                            )
+                        }
                     }
                     IconButton(onClick = { onDelete(lesson.id) }) {
                         Icon(
@@ -594,6 +688,33 @@ private fun LessonsTabContent(
                     }
                 }
             }
+        }
+    }
+
+    if (showPicker) {
+        val pickerState = rememberDatePickerState(
+            initialSelectedDateMillis = selectedDate
+                .atStartOfDay(java.time.ZoneOffset.UTC)
+                .toInstant()
+                .toEpochMilli()
+        )
+        DatePickerDialog(
+            onDismissRequest = { showPicker = false },
+            confirmButton = {
+                TextButton(onClick = {
+                    pickerState.selectedDateMillis?.let { ms ->
+                        selectedDate = java.time.Instant.ofEpochMilli(ms)
+                            .atZone(java.time.ZoneOffset.UTC)
+                            .toLocalDate()
+                    }
+                    showPicker = false
+                }) { Text("Выбрать") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPicker = false }) { Text("Отмена") }
+            }
+        ) {
+            DatePicker(state = pickerState)
         }
     }
 }
