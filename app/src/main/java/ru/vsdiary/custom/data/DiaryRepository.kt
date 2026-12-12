@@ -111,6 +111,24 @@ class DiaryRepository(private val context: Context) {
         }
     }
 
+    suspend fun clearSyncedData() {
+        runCatching {
+            synchronized(RAW_LOCK) {
+                File(context.filesDir, "vs_raw.txt").delete()
+                File(context.filesDir, "vs_dom.txt").delete()
+            }
+        }
+        updateState { state ->
+            state.copy(
+                lessons = state.lessons.filter { it.id.startsWith("ls_") },
+                homework = state.homework.filter { it.id.startsWith("hw_") },
+                marks = emptyList(),
+                lastSyncTime = "Очищено",
+                syncLogs = emptyList()
+            )
+        }
+    }
+
     suspend fun applySyncedData(
         lessons: List<LessonItem>?,
         homework: List<HomeworkItem>?,
@@ -120,11 +138,11 @@ class DiaryRepository(private val context: Context) {
     ) {
         val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd.MM HH:mm"))
         updateState { state ->
-            val newLogs = (listOf(SyncLogEntry(logUrl, stamp, preview.take(260))) + state.syncLogs).take(25)
+            val newLogs = (listOf(SyncLogEntry(logUrl, stamp, preview.take(300))) + state.syncLogs).take(35)
             state.copy(
                 lessons = if (!lessons.isNullOrEmpty()) mergeLessons(state.lessons, lessons) else state.lessons,
                 homework = if (!homework.isNullOrEmpty()) mergeHomework(state.homework, homework) else state.homework,
-                marks = if (!marks.isNullOrEmpty()) chooseMarks(state.marks, marks) else state.marks,
+                marks = if (!marks.isNullOrEmpty()) mergeMarks(state.marks, marks) else state.marks,
                 lastSyncTime = stamp,
                 isAuthenticated = true,
                 syncLogs = newLogs
@@ -132,30 +150,40 @@ class DiaryRepository(private val context: Context) {
         }
     }
 
-    /** Новые уроки заменяют только те даты, которые пришли в ответе; остальные недели сохраняются. */
+    private fun isSampleLesson(l: LessonItem): Boolean =
+        SAMPLE_LESSON_IDS.contains(l.id)
+
+    private fun isSampleHomework(h: HomeworkItem): Boolean =
+        SAMPLE_HW_IDS.contains(h.id)
+
     private fun mergeLessons(old: List<LessonItem>, new: List<LessonItem>): List<LessonItem> {
+        val realOld = old.filterNot { isSampleLesson(it) }
         val newDates = new.filter { it.date.isNotEmpty() }.map { it.date }.toSet()
-        val hasUndatedNew = new.any { it.date.isEmpty() }
-        val kept = old.filter { l ->
+        val newUndatedDays = new.filter { it.date.isEmpty() }.map { it.dayOfWeek }.toSet()
+
+        val kept = realOld.filter { l ->
             when {
+                l.id.startsWith("ls_") -> true
                 l.date.isNotEmpty() -> l.date !in newDates
-                l.id.startsWith("sync_") -> !(hasUndatedNew || newDates.isNotEmpty())
-                else -> true
+                newDates.isNotEmpty() -> false
+                else -> l.dayOfWeek !in newUndatedDays
             }
         }
         return (kept + new)
+            .distinctBy { "${it.date}_${it.dayOfWeek}_${it.number}_${it.subject.lowercase()}" }
             .sortedWith(compareBy({ it.date.ifEmpty { "0000" } }, { it.dayOfWeek }, { it.number }))
             .takeLast(2500)
     }
 
-    private fun hwKey(h: HomeworkItem) = "${h.subject}|${h.task}|${h.date}"
+    private fun hwKey(h: HomeworkItem) =
+        "${h.subject.trim().lowercase()}|${h.task.trim().lowercase()}|${h.date}"
 
     private fun mergeHomework(old: List<HomeworkItem>, new: List<HomeworkItem>): List<HomeworkItem> {
-        if (old == SampleData.homework) return new
-        val legacyId = Regex("sync_hw_\\d+")
+        val realOld = old.filterNot { isSampleHomework(it) }
+        val legacyId = Regex("""sync_hw_\d+""")
         val today = LocalDate.now()
         val merged = LinkedHashMap<String, HomeworkItem>()
-        old.filterNot { legacyId.matches(it.id) }.forEach { merged[hwKey(it)] = it }
+        realOld.filterNot { legacyId.matches(it.id) }.forEach { merged[hwKey(it)] = it }
         new.forEach { n ->
             val prev = merged[hwKey(n)]
             merged[hwKey(n)] = if (prev != null) n.copy(completed = prev.completed) else n
@@ -164,41 +192,63 @@ class DiaryRepository(private val context: Context) {
             val d = runCatching { LocalDate.parse(h.date) }.getOrNull()
             when {
                 d == null -> h
-                d.isBefore(today.minusDays(14)) -> null
+                d.isBefore(today.minusDays(21)) -> null
                 else -> {
                     val (label, left) = ScheduleClock.dueLabel(d, today)
                     h.copy(dueLabel = label, daysLeft = left)
                 }
             }
-        }.sortedWith(compareBy({ it.completed }, { it.daysLeft }))
+        }.sortedWith(compareBy({ it.completed }, { it.daysLeft }, { it.subject }))
     }
 
-    /** Оценки из частичных ответов не должны затирать более полный список. */
-    private fun chooseMarks(old: List<SubjectMarks>, new: List<SubjectMarks>): List<SubjectMarks> {
-        if (old == SampleData.marks) return new
-        val oldTotal = old.sumOf { it.marks.size }
-        val newTotal = new.sumOf { it.marks.size }
-        return if (newTotal >= oldTotal) new else old
+    private fun mergeMarks(old: List<SubjectMarks>, new: List<SubjectMarks>): List<SubjectMarks> {
+        val base = if (old == SampleData.marks) emptyList() else old
+        val bySubject = LinkedHashMap<String, SubjectMarks>()
+        base.forEach { bySubject[it.subject.trim().lowercase()] = it }
+        new.forEach { incoming ->
+            val key = incoming.subject.trim().lowercase()
+            val prev = bySubject[key]
+            if (prev == null || incoming.marks.size >= prev.marks.size) {
+                bySubject[key] = incoming
+            }
+        }
+        return bySubject.values.sortedBy { it.subject }
     }
 
-    /** Сырые ответы сайта (для диагностики разбора). Не больше 2 ответов на один тип запроса. */
     fun appendRaw(url: String, body: String) {
         runCatching {
             synchronized(RAW_LOCK) {
                 val file = File(context.filesDir, "vs_raw.txt")
                 val existing = if (file.exists()) file.readText() else ""
-                val key = url.replace(Regex("[0-9]+"), "#").take(160)
+                val key = url.replace(Regex("""[0-9]+"""), "#").take(160)
                 val header = "### $key |"
                 if (existing.split(header).size - 1 < 2) {
                     val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd.MM HH:mm:ss"))
-                    val block = "$header $stamp | $url\n${body.take(6000)}\n\n"
+                    val block = "$header $stamp | $url\n${body.take(8000)}\n\n"
                     var all = existing + block
-                    if (all.length > 120_000) {
-                        val idx = all.indexOf("### ", all.length - 120_000)
+                    if (all.length > 160_000) {
+                        val idx = all.indexOf("### ", all.length - 160_000)
                         all = if (idx >= 0) all.substring(idx) else block
                     }
                     file.writeText(all)
                 }
+            }
+        }
+    }
+
+    fun saveDomSnapshot(url: String, text: String) {
+        runCatching {
+            synchronized(RAW_LOCK) {
+                val file = File(context.filesDir, "vs_dom.txt")
+                val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd.MM HH:mm:ss"))
+                val existing = if (file.exists()) file.readText() else ""
+                val block = "=== DOM $stamp | $url ===\n${text.take(15_000)}\n\n"
+                var all = existing + block
+                if (all.length > 60_000) {
+                    val idx = all.indexOf("=== DOM ", all.length - 60_000)
+                    all = if (idx >= 0) all.substring(idx) else block
+                }
+                file.writeText(all)
             }
         }
     }
@@ -210,12 +260,32 @@ class DiaryRepository(private val context: Context) {
         }
     }.getOrDefault("")
 
-    private companion object {
-        val RAW_LOCK = Any()
-    }
+    fun readFullDump(): String = runCatching {
+        synchronized(RAW_LOCK) {
+            val raw = File(context.filesDir, "vs_raw.txt").let { if (it.exists()) it.readText() else "" }
+            val dom = File(context.filesDir, "vs_dom.txt").let { if (it.exists()) it.readText() else "" }
+            buildString {
+                if (raw.isNotBlank()) {
+                    append("===== NETWORK JSON =====\n")
+                    append(raw)
+                    append("\n")
+                }
+                if (dom.isNotBlank()) {
+                    append("===== PAGE DOM TEXT =====\n")
+                    append(dom)
+                }
+            }.ifBlank { "Дамп пустой — открой дневник и нажми «Всё скопировать»." }
+        }
+    }.getOrDefault("")
 
     suspend fun markAuthenticated() {
         val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd.MM HH:mm"))
         updateState { it.copy(isAuthenticated = true, lastSyncTime = stamp) }
+    }
+
+    private companion object {
+        val RAW_LOCK = Any()
+        val SAMPLE_LESSON_IDS = SampleData.lessons.map { it.id }.toSet()
+        val SAMPLE_HW_IDS = SampleData.homework.map { it.id }.toSet()
     }
 }
