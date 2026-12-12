@@ -1,5 +1,0 @@
-<resources>
-    <string name="app_name">VS Diary</string>
-    <string name="widget_name">Расписание VS</string>
-    <string name="widget_description">Текущий урок, таймер и расписание на день</string>
-</resources>
