@@ -196,7 +196,16 @@ fun SyncWebViewScreen(
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): Boolean {
-                                val url = request?.url?.toString() ?: return false
+                                val uri = request?.url ?: return false
+                                val url = uri.toString()
+                                val host = uri.host.orEmpty()
+                                // Сайт школы редиректит на http://... — поднимаем до https://
+                                if (url.startsWith("http://") &&
+                                    (host.endsWith("belregion.ru") || host.endsWith("vsopen.ru"))
+                                ) {
+                                    view?.loadUrl("https://" + url.removePrefix("http://"))
+                                    return true
+                                }
                                 return !(url.startsWith("http://") || url.startsWith("https://"))
                             }
 
