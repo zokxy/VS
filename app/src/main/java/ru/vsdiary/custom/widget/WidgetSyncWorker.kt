@@ -11,6 +11,7 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import ru.vsdiary.custom.data.DiaryRepository
+import ru.vsdiary.custom.sync.DirectApiSync
 import ru.vsdiary.custom.sync.HeadlessSync
 import ru.vsdiary.custom.sync.SyncResult
 import java.util.concurrent.TimeUnit
@@ -22,11 +23,23 @@ class WidgetSyncWorker(
 
     override suspend fun doWork(): Result {
         val repo = DiaryRepository(applicationContext)
-        if (repo.getState().isAuthenticated) {
-            val result = runCatching { HeadlessSync.run(applicationContext, repo) }
-                .getOrDefault(SyncResult.NO_DATA)
+        val state = repo.getState()
+        if (state.isAuthenticated) {
+            var result = if (state.endpoints.isNotEmpty()) {
+                runCatching {
+                    DirectApiSync.pollNow(applicationContext, repo, fullYear = false, notifyDiffs = true)
+                }.getOrDefault(SyncResult.NO_DATA)
+            } else {
+                SyncResult.NO_DATA
+            }
+
+            if (result == SyncResult.NO_DATA) {
+                result = runCatching {
+                    HeadlessSync.run(applicationContext, repo, notifyDiffs = true)
+                }.getOrDefault(SyncResult.NO_DATA)
+            }
+
             if (result == SyncResult.NEEDS_LOGIN) {
-                // Сессия истекла: в приложении снова появится «Войти в Виртуальную школу»
                 repo.updateState { it.copy(isAuthenticated = false) }
             }
         }
@@ -53,14 +66,13 @@ class WidgetSyncWorker(
             )
         }
 
-        /** Одноразовая синхронизация при каждом открытии приложения. */
         fun syncNow(context: Context) {
             val request = OneTimeWorkRequestBuilder<WidgetSyncWorker>()
                 .setConstraints(netConstraints)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 NOW_NAME,
-                ExistingWorkPolicy.KEEP,
+                ExistingWorkPolicy.REPLACE,
                 request
             )
         }
