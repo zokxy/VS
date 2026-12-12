@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
 import android.net.http.SslError
+import android.os.SystemClock
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceRequest
@@ -17,6 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import ru.vsdiary.custom.data.DiaryRepository
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 enum class SyncResult { OK, NEEDS_LOGIN, NO_DATA }
 
@@ -28,16 +30,24 @@ object HeadlessSync {
     private const val VS_URL = "https://vs.belregion.ru/services"
     private const val UA =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-    private const val TIMEOUT_MS = 25_000L
+    private const val TIMEOUT_MS = 45_000L
     private const val STEP_MS = 500L
-    private const val SETTLE_MS = 6_000L
+    private const val QUIET_MS = 5_000L
+    private const val SWEEP_EVERY_MS = 6 * 60 * 60 * 1000L
 
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun run(context: Context, repo: DiaryRepository): SyncResult =
         withContext(Dispatchers.Main) {
             val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
             val gotData = AtomicBoolean(false)
+            val lastData = AtomicLong(0L)
+            val prefs = context.applicationContext.getSharedPreferences("vs_sync", Context.MODE_PRIVATE)
+            val allowSweep = System.currentTimeMillis() - prefs.getLong("last_sweep", 0L) > SWEEP_EVERY_MS
             val webView = WebView(context.applicationContext)
+            val sweepCb: (String, Int, Int, Int) -> Unit = { u, st, from, to ->
+                prefs.edit().putLong("last_sweep", System.currentTimeMillis()).apply()
+                VsJsBridge.runSweep(webView, u, st, from, to)
+            }
             try {
                 val cm = CookieManager.getInstance()
                 cm.setAcceptCookie(true)
@@ -48,7 +58,15 @@ object HeadlessSync {
                 webView.settings.userAgentString = UA
 
                 webView.addJavascriptInterface(
-                    VsJsBridge(repo, ioScope) { gotData.set(true) },
+                    VsJsBridge(
+                        repo,
+                        ioScope,
+                        onScheduleUrl = if (allowSweep) sweepCb else null,
+                        onStatus = {
+                            gotData.set(true)
+                            lastData.set(SystemClock.elapsedRealtime())
+                        }
+                    ),
                     "VsBridge"
                 )
                 VsJsBridge.installDocumentStartHook(webView)
@@ -95,7 +113,7 @@ object HeadlessSync {
                 while (waited < TIMEOUT_MS) {
                     delay(STEP_MS)
                     waited += STEP_MS
-                    if (gotData.get() && waited >= SETTLE_MS) break
+                    if (gotData.get() && SystemClock.elapsedRealtime() - lastData.get() >= QUIET_MS) break
                 }
 
                 val finalUrl = webView.url.orEmpty()
