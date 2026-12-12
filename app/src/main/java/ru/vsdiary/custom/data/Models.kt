@@ -24,7 +24,11 @@ data class ThemeConfig(
     val widgetStyle: WidgetStyle = WidgetStyle.SPLIT_CLASSIC,
     val widgetAlpha: Float = 0.96f,
     val widgetCornerDp: Int = 24,
-    val showRoomNumbers: Boolean = true
+    val showRoomNumbers: Boolean = true,
+    val liveSyncEnabled: Boolean = true,
+    val liveSyncIntervalSec: Int = 60,
+    val notifyOnNewMarks: Boolean = true,
+    val notifyOnNewHomework: Boolean = true
 )
 
 @Serializable
@@ -56,13 +60,35 @@ data class HomeworkItem(
 )
 
 @Serializable
+data class MarkRecord(
+    val id: String,
+    val subject: String,
+    val value: Int,
+    val date: String = "",
+    val period: String = "",
+    val reason: String = ""
+)
+
+@Serializable
 data class SubjectMarks(
     val subject: String,
-    val marks: List<Int>
+    val marks: List<Int>,
+    val records: List<MarkRecord> = emptyList()
 ) {
     val average: Double
         get() = if (marks.isEmpty()) 0.0 else marks.average()
 }
+
+@Serializable
+data class CapturedEndpoint(
+    val id: String,
+    val method: String = "GET",
+    val url: String,
+    val body: String = "",
+    val headers: Map<String, String> = emptyMap(),
+    val kind: String = "MIXED",
+    val hasDate: Boolean = false
+)
 
 @Serializable
 data class SyncLogEntry(
@@ -79,7 +105,8 @@ data class DiaryState(
     val theme: ThemeConfig = ThemeConfig(),
     val lastSyncTime: String = "Не синхронизировано",
     val isAuthenticated: Boolean = false,
-    val syncLogs: List<SyncLogEntry> = emptyList()
+    val syncLogs: List<SyncLogEntry> = emptyList(),
+    val endpoints: List<CapturedEndpoint> = emptyList()
 )
 
 object SampleData {
