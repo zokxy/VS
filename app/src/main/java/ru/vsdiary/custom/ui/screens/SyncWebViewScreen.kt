@@ -1,9 +1,14 @@
 package ru.vsdiary.custom.ui.screens
 
 import android.annotation.SuppressLint
+import android.net.Uri
+import android.net.http.SslError
 import android.webkit.CookieManager
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -49,6 +54,8 @@ import ru.vsdiary.custom.data.SyncLogEntry
 import ru.vsdiary.custom.sync.VsJsBridge
 
 private const val VS_URL = "https://vs.belregion.ru/services"
+private const val CHROME_UA =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -168,7 +175,10 @@ fun SyncWebViewScreen(
                         settings.databaseEnabled = true
                         settings.useWideViewPort = true
                         settings.loadWithOverviewMode = true
-                        settings.userAgentString = settings.userAgentString.replace("; wv", "")
+                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                        settings.javaScriptCanOpenWindowsAutomatically = true
+                        settings.setSupportMultipleWindows(false)
+                        settings.userAgentString = CHROME_UA
 
                         addJavascriptInterface(
                             VsJsBridge(repo, scope) { msg -> statusText = msg },
@@ -182,15 +192,59 @@ fun SyncWebViewScreen(
                         }
 
                         webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                return false
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val uri = request?.url ?: return false
+                                val url = uri.toString()
+                                val host = uri.host.orEmpty()
+                                // Сайт школы редиректит на http://... — поднимаем до https://
+                                if (url.startsWith("http://") &&
+                                    (host.endsWith("belregion.ru") || host.endsWith("vsopen.ru"))
+                                ) {
+                                    view?.loadUrl("https://" + url.removePrefix("http://"))
+                                    return true
+                                }
+                                return !(url.startsWith("http://") || url.startsWith("https://"))
+                            }
+
+                            @SuppressLint("WebViewClientOnReceivedSslError")
+                            override fun onReceivedSslError(
+                                view: WebView?,
+                                handler: SslErrorHandler?,
+                                error: SslError?
+                            ) {
+                                val host = error?.url?.let { Uri.parse(it).host } ?: ""
+                                if (host.endsWith("belregion.ru") ||
+                                    host.endsWith("vsopen.ru") ||
+                                    host.endsWith("gosuslugi.ru")
+                                ) {
+                                    handler?.proceed()
+                                } else {
+                                    handler?.cancel()
+                                }
+                            }
+
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: WebResourceError?
+                            ) {
+                                if (request?.isForMainFrame == true) {
+                                    statusText = "${error?.description} · ${request.url}"
+                                }
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 CookieManager.getInstance().flush()
                                 view?.evaluateJavascript(VsJsBridge.INJECT_HOOK_JS, null)
-                                if (url != null && url.contains("vs.belregion.ru")) {
+                                if (url != null &&
+                                    url.contains("vs.belregion.ru") &&
+                                    !url.contains("/auth/") &&
+                                    !url.contains("login")
+                                ) {
                                     statusText = "Авторизовано · куки сохранены"
                                 }
                             }
