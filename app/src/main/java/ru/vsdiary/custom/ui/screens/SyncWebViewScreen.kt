@@ -56,6 +56,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -65,6 +66,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.launch
 import ru.vsdiary.custom.data.DiaryRepository
 import ru.vsdiary.custom.data.SyncLogEntry
+import ru.vsdiary.custom.sync.DirectApiSync
 import ru.vsdiary.custom.sync.VsJsBridge
 
 private const val VS_DIARY_URL = "https://vs.belregion.ru/schools/diary"
@@ -79,9 +81,10 @@ fun SyncWebViewScreen(
     onClose: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var progress by remember { mutableFloatStateOf(0f) }
-    var statusText by remember { mutableStateOf("Войди через Госуслуги 1 раз и жми «Всё скопировать»") }
+    var statusText by remember { mutableStateOf("Войди 1 раз и жми «Весь год + оценки»") }
     var showLogs by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
@@ -103,7 +106,7 @@ fun SyncWebViewScreen(
             }
             Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
                 Text(
-                    text = "Виртуальная школа · v1.0.3",
+                    text = "Виртуальная школа · v1.0.4",
                     color = Color.White,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp
@@ -137,8 +140,11 @@ fun SyncWebViewScreen(
         ) {
             Surface(
                 onClick = {
-                    statusText = "Запущена полная синхронизация..."
-                    VsJsBridge.runFullSync(webViewRef)
+                    statusText = "Скачиваю весь учебный год и все оценки..."
+                    VsJsBridge.runFullYearSync(webViewRef)
+                    scope.launch {
+                        DirectApiSync.pollNow(context, repo, fullYear = true, notifyDiffs = false)
+                    }
                 },
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.secondary
@@ -149,7 +155,7 @@ fun SyncWebViewScreen(
                 ) {
                     Icon(Icons.Rounded.Sync, contentDescription = null, tint = Color.Black, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text("Всё скопировать", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("Весь год + оценки", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
             }
 
@@ -175,7 +181,7 @@ fun SyncWebViewScreen(
                 onClick = {
                     scope.launch {
                         repo.clearSyncedData()
-                        statusText = "Старые данные и мусор очищены"
+                        statusText = "Кэш очищен — нажми «Весь год + оценки»"
                     }
                 },
                 shape = CircleShape,
@@ -283,9 +289,10 @@ fun SyncWebViewScreen(
                             VsJsBridge(
                                 repo = repo,
                                 scope = scope,
-                                onScheduleUrl = { url, step, from, to ->
-                                    VsJsBridge.runSweep(wv, url, step, from, to)
+                                onScheduleRequest = { url, method, body, step, from, to ->
+                                    VsJsBridge.runSweep(wv, url, method, body, step, from, to)
                                 },
+                                notifyDiffs = false,
                                 onStatus = { msg -> statusText = msg }
                             ),
                             "VsBridge"
@@ -359,7 +366,7 @@ fun SyncWebViewScreen(
                                     !url.contains("/auth/") &&
                                     !url.contains("login")
                                 ) {
-                                    statusText = "Авторизовано · жми «Всё скопировать»"
+                                    statusText = "Авторизовано · жми «Весь год + оценки»"
                                     view?.postDelayed({ VsJsBridge.scrapeNow(view) }, 1600L)
                                 }
                             }
